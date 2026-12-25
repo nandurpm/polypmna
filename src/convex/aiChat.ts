@@ -324,9 +324,12 @@ function getProviders(): Provider[] {
     process.env.NVIDIA_API ||
     process.env.NVDIA_API;
   const configuredNvidiaModel = process.env.NVIDIA_MODEL;
+  // This budget covers the whole stream, not just first token; the legacy
+  // 10s value (still written by the deploy workflow) aborted healthy NVIDIA
+  // answers mid-stream and discarded the partial text, so floor it at 20s.
   const nvidiaTimeoutMs = Math.min(
-    Math.max(Number(process.env.POLY_AI_NVIDIA_TIMEOUT_MS || 10_000), 5_000),
-    10_000,
+    Math.max(Number(process.env.POLY_AI_NVIDIA_TIMEOUT_MS || 20_000), 20_000),
+    30_000,
   );
   const openRouterTimeoutMs = Math.min(
     Math.max(Number(process.env.POLY_AI_PROVIDER_TIMEOUT_MS || 25_000), 10_000),
@@ -494,11 +497,19 @@ export const runChatStream = internalAction({
     const nvidiaProviders = availableProviders.filter((provider) =>
       provider.name.startsWith("NVIDIA"),
     );
+    // Sarvam (and any other configured provider) must stay in the failover
+    // chain in every ordering; previously a degraded NVIDIA/OpenRouter
+    // silently dropped it, leaving no final fallback.
+    const otherProviders = availableProviders.filter(
+      (provider) =>
+        !provider.name.startsWith("OpenRouter") &&
+        !provider.name.startsWith("NVIDIA"),
+    );
     const providers =
       nvidiaDegraded && !openRouterDegraded
-        ? [...openRouterProviders, ...nvidiaProviders]
+        ? [...openRouterProviders, ...nvidiaProviders, ...otherProviders]
         : openRouterDegraded && !nvidiaDegraded
-          ? [...nvidiaProviders, ...openRouterProviders]
+          ? [...nvidiaProviders, ...openRouterProviders, ...otherProviders]
           : availableProviders;
     console.info("[POLY AI] provider_order", {
       mode:
@@ -515,6 +526,10 @@ export const runChatStream = internalAction({
       providerCooldownMs,
     });
     let pendingDelta = "";
+    // Longest partial answer from any provider that failed mid-stream, so a
+    // total outage can still show it (marked incomplete) instead of nothing.
+    let currentPartial = "";
+    let bestPartial = "";
     let flushTimer: ReturnType<typeof setTimeout> | null = null;
     let flushPromise = Promise.resolve();
 
@@ -533,6 +548,7 @@ export const runChatStream = internalAction({
     };
 
     const onDelta = async (delta: string) => {
+      currentPartial += delta;
       pendingDelta += delta;
       if (flushTimer === null) {
         flushTimer = setTimeout(() => {
@@ -606,6 +622,7 @@ export const runChatStream = internalAction({
         break;
       }
       const startedAt = Date.now();
+      currentPartial = "";
       try {
         const result = await callStreamingProvider(
           { ...provider, timeoutMs: Math.min(provider.timeoutMs, remainingMs) },
@@ -635,6 +652,8 @@ export const runChatStream = internalAction({
         return;
       } catch (error) {
         await flushRemaining();
+        if (currentPartial.trim().length > bestPartial.trim().length)
+          bestPartial = currentPartial;
         await ctx.runMutation(internal.chat.recordProviderHealth, {
           provider: provider.name,
           ok: false,
@@ -660,6 +679,17 @@ export const runChatStream = internalAction({
       }
     }
 
+    if (bestPartial.trim().length >= 40) {
+      await ctx.runMutation(internal.chat.finishAiStream, {
+        streamId: args.streamId,
+        userId: args.userId,
+        content:
+          bestPartial.trim() +
+          "\n\n*(Answer incomplete — the AI connection was interrupted. Please retry for a full answer.)*",
+        provider: "partial",
+      });
+      return;
+    }
     await ctx.runMutation(internal.chat.failAiStream, {
       streamId: args.streamId,
       userId: args.userId,
